@@ -11,7 +11,11 @@ import { boundary } from "@shopify/shopify-app-react-router/server";
 import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
 import { scoreTone } from "../fixes";
-import { rollback, type FixReport } from "../services/optimizer.server";
+import {
+  clearUnappliedRecords,
+  rollback,
+  type FixReport,
+} from "../services/optimizer.server";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { session } = await authenticate.admin(request);
@@ -45,8 +49,17 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const { admin, session } = await authenticate.admin(request);
   const form = await request.formData();
   try {
+    if (form.get("intent") === "clear-unapplied") {
+      const cleared = await clearUnappliedRecords(admin, session.shop);
+      return {
+        ok: true as const,
+        message: cleared
+          ? `Removed ${cleared} entr${cleared === 1 ? "y" : "ies"} that were never applied`
+          : "No unapplied entries found",
+      };
+    }
     await rollback(admin, session.shop, String(form.get("id")));
-    return { ok: true as const };
+    return { ok: true as const, message: "Rolled back" };
   } catch (error) {
     return { ok: false as const, error: error instanceof Error ? error.message : String(error) };
   }
@@ -59,7 +72,7 @@ export default function History() {
 
   useEffect(() => {
     if (fetcher.state !== "idle" || !fetcher.data) return;
-    if (fetcher.data.ok) shopify.toast.show("Rolled back");
+    if (fetcher.data.ok) shopify.toast.show(fetcher.data.message);
     else shopify.toast.show(fetcher.data.error, { isError: true });
   }, [fetcher.state, fetcher.data, shopify]);
 
@@ -70,6 +83,20 @@ export default function History() {
           <s-paragraph>No fixes have been applied yet.</s-paragraph>
         ) : (
           <s-stack direction="block" gap="base">
+            <s-stack direction="inline" gap="base" alignItems="center">
+              <s-button
+                onClick={() => fetcher.submit({ intent: "clear-unapplied" }, { method: "POST" })}
+                {...(fetcher.state !== "idle" && fetcher.formData?.get("intent") === "clear-unapplied"
+                  ? { loading: true }
+                  : {})}
+              >
+                Clear entries that were never applied
+              </s-button>
+              <s-text color="subdued">
+                Removes entries whose theme files were never changed (for example, runs Shopify
+                rejected). Applied optimizations are kept.
+              </s-text>
+            </s-stack>
             {optimizations.map((o) => (
               <s-box key={o.id} padding="base" borderWidth="base" borderRadius="base">
                 <s-stack direction="block" gap="small-200">

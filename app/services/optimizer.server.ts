@@ -375,3 +375,34 @@ export async function rollback(admin: AdminApiContext, shop: string, id: string)
 
   await prisma.optimization.update({ where: { id }, data: { rolledBack: true } });
 }
+
+// Deletes History records whose theme edits never landed — e.g. runs Shopify rejected
+// before the app handled missing theme access. A record qualifies only if it backed up
+// theme files and every one of those files still matches its backup exactly, so records
+// that changed the theme (and app-embed-only records) are never touched.
+export async function clearUnappliedRecords(admin: AdminApiContext, shop: string) {
+  const records = await prisma.optimization.findMany({ where: { shop, rolledBack: false } });
+  const candidates = records
+    .map((r) => ({
+      id: r.id,
+      themeId: r.themeId,
+      files: (JSON.parse(r.backups) as ThemeFile[]).filter((b) => b.filename !== HEAD_CONFIG_FILE),
+    }))
+    .filter((r) => r.files.length);
+
+  let cleared = 0;
+  for (const themeId of new Set(candidates.map((c) => c.themeId))) {
+    const forTheme = candidates.filter((c) => c.themeId === themeId);
+    const names = [...new Set(forTheme.flatMap((c) => c.files.map((f) => f.filename)))];
+    const current = new Map(
+      (await readThemeFiles(admin, themeId, names)).map((f) => [f.filename, f.content]),
+    );
+    const unapplied = forTheme
+      .filter((c) => c.files.every((f) => current.get(f.filename) === f.content))
+      .map((c) => c.id);
+    if (unapplied.length) {
+      cleared += (await prisma.optimization.deleteMany({ where: { shop, id: { in: unapplied } } })).count;
+    }
+  }
+  return cleared;
+}
