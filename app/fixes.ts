@@ -18,6 +18,14 @@ export interface FixDefinition {
   auditIds: string[];
 }
 
+// Fixes delivered through the app embed. Every other fix edits theme code, which
+// Shopify only allows for public apps that hold a write_themes exemption.
+const EMBED_FIXES: FixId[] = ["preload-lcp", "preconnect"];
+
+export function editsThemeCode(id: FixId) {
+  return !EMBED_FIXES.includes(id);
+}
+
 export const FIXES: FixDefinition[] = [
   {
     id: "preload-lcp",
@@ -106,12 +114,15 @@ export function recommendedFixes(failingAuditIds: string[]): FixId[] {
   );
 }
 
-// One-click optimize: only the low-risk recommended fixes.
-// Medium-risk fixes (defer JS) can break store features, so they're manual only.
-export function oneClickFixes(recommended: FixId[]): FixId[] {
-  return FIXES.filter((f) => f.risk === "low" && recommended.includes(f.id)).map(
-    (f) => f.id,
-  );
+// One-click optimize: only the low-risk recommended fixes, and only fixes the app is
+// allowed to apply. Medium-risk fixes (defer JS) can break store features, so they're manual only.
+export function oneClickFixes(recommended: FixId[], themeWrite: boolean): FixId[] {
+  return FIXES.filter(
+    (f) =>
+      f.risk === "low" &&
+      recommended.includes(f.id) &&
+      (themeWrite || !editsThemeCode(f.id)),
+  ).map((f) => f.id);
 }
 
 export function scoreTone(score: number): "success" | "warning" | "critical" {

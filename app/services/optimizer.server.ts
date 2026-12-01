@@ -31,6 +31,15 @@ const ABOVE_FOLD_FILE =
 const NON_CRITICAL_CSS =
   /(font-?awesome|fontawesome|icons?|animate|aos|fancybox|lightbox|magnific|photoswipe|slick-theme|owl\.theme|glightbox)[^/]*\.css/i;
 
+export const THEME_ACCESS_MESSAGE =
+  "Shopify hasn't approved this app to edit theme code yet (write_themes exemption), so theme code fixes can't be applied. The LCP preload and preconnect fixes still work through the app embed.";
+
+// Public apps without Shopify's write_themes exemption get "Access denied" from themeFilesUpsert/Delete.
+function isThemeAccessDenied(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  return /access denied for themeFiles|write_themes|exemption/i.test(message);
+}
+
 export interface FixReport {
   id: FixId;
   title: string;
@@ -322,7 +331,17 @@ export async function applyPlan(
       speedTestId,
     },
   });
-  await writeThemeFiles(admin, theme.id, plan.changes);
+  try {
+    await writeThemeFiles(admin, theme.id, plan.changes);
+  } catch (error) {
+    // Shopify refused the first write, so nothing changed: drop the record instead of
+    // listing fixes in History that were never applied.
+    if (isThemeAccessDenied(error)) {
+      await prisma.optimization.delete({ where: { id: record.id } });
+      throw new Error(THEME_ACCESS_MESSAGE);
+    }
+    throw error;
+  }
   if (plan.head) await setHeadConfig(admin, plan.head.ownerId, plan.head.after);
   return record;
 }
@@ -341,8 +360,14 @@ export async function rollback(admin: AdminApiContext, shop: string, id: string)
   const created: string[] = JSON.parse(record.createdFiles);
   const headBackup = backups.find((b) => b.filename === HEAD_CONFIG_FILE);
   // Restore the layout before deleting the snippet, or its render tag would break.
-  await writeThemeFiles(admin, record.themeId, backups.filter((b) => b !== headBackup));
-  await deleteThemeFiles(admin, record.themeId, created);
+  // Without theme access the app could never have changed these files, so there is
+  // nothing to restore (this also clears records from runs that Shopify rejected).
+  try {
+    await writeThemeFiles(admin, record.themeId, backups.filter((b) => b !== headBackup));
+    await deleteThemeFiles(admin, record.themeId, created);
+  } catch (error) {
+    if (!isThemeAccessDenied(error)) throw error;
+  }
   if (headBackup) {
     const { ownerId } = await getHeadConfig(admin);
     await setHeadConfig(admin, ownerId, headBackup.content || JSON.stringify(EMPTY_HEAD_CONFIG));

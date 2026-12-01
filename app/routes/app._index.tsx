@@ -10,7 +10,7 @@ import { boundary } from "@shopify/shopify-app-react-router/server";
 
 import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
-import { FIXES, oneClickFixes, scoreTone, type FixId } from "../fixes";
+import { FIXES, editsThemeCode, oneClickFixes, scoreTone, type FixId } from "../fixes";
 import type { Metric, Strategy } from "../services/pagespeed.server";
 import { getStoreInfo } from "../services/theme.server";
 import { embedActivationUrl, isEmbedEnabled } from "../services/head-config.server";
@@ -19,6 +19,7 @@ import {
   lastOptimization,
   parseTest,
   recommendedFor,
+  themeWriteEnabled,
   type IntentResult,
 } from "../services/speed.server";
 
@@ -44,6 +45,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     recommended: latest ? [...new Set(recommendedFor(latest))] : [],
     lastRun,
     embedEnabled: liveTheme ? await isEmbedEnabled(admin, liveTheme.id) : false,
+    themeWrite: themeWriteEnabled(),
     embedUrl: embedActivationUrl(session.shop),
   };
 };
@@ -90,8 +92,11 @@ function metricValue(metrics: Metric[] | undefined, id: string) {
 }
 
 export default function Dashboard() {
-  const { store, latest, previous, recommended, lastRun, embedEnabled, embedUrl } =
+  const { store, latest, previous, recommended, lastRun, embedEnabled, embedUrl, themeWrite } =
     useLoaderData<typeof loader>();
+  // Without Shopify's write_themes exemption only the app embed fixes can be applied.
+  const allowed = (id: FixId) => themeWrite || !editsThemeCode(id);
+  const selectable = recommended.filter(allowed);
   const shopify = useAppBridge();
   const revalidator = useRevalidator();
 
@@ -102,13 +107,13 @@ export default function Dashboard() {
   const [url, setUrl] = useState(latest?.url ?? store.storeUrl);
   const [strategy, setStrategy] = useState<Strategy>(latest?.strategy ?? "mobile");
   const [themeId, setThemeId] = useState(liveTheme?.id ?? store.themes[0]?.id ?? "");
-  const [selected, setSelected] = useState<FixId[]>(recommended);
+  const [selected, setSelected] = useState<FixId[]>(selectable);
 
   const [stage, setStage] = useState<Stage>("idle");
   const [stageError, setStageError] = useState("");
   const [noChanges, setNoChanges] = useState(false);
 
-  useEffect(() => setSelected(recommended), [latest?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => setSelected(selectable), [latest?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const testing = testFetcher.state !== "idle";
   const fixing = fixFetcher.state !== "idle";
@@ -179,7 +184,7 @@ export default function Dashboard() {
 
   const previewData = fixFetcher.data?.ok ? fixFetcher.data : null;
   const selectedTheme = store.themes.find((t) => t.id === themeId);
-  const autoFixes = FIXES.filter((f) => oneClickFixes(recommended).includes(f.id));
+  const autoFixes = FIXES.filter((f) => oneClickFixes(recommended, themeWrite).includes(f.id));
 
   return (
     <s-page heading="Speed Optimizer">
@@ -396,6 +401,7 @@ export default function Dashboard() {
                   <s-checkbox
                     label={fix.title}
                     checked={selected.includes(fix.id)}
+                    disabled={!allowed(fix.id)}
                     onChange={(e) => toggleFix(fix.id, e.currentTarget.checked)}
                   />
                   <s-text color="subdued">{fix.description}</s-text>
@@ -405,6 +411,7 @@ export default function Dashboard() {
                     ))}
                     {recommended.includes(fix.id) && <s-badge tone="info">Recommended</s-badge>}
                     {fix.risk === "medium" && <s-badge tone="warning">Medium risk</s-badge>}
+                    {!allowed(fix.id) && <s-badge>Needs Shopify approval</s-badge>}
                   </s-stack>
                 </s-stack>
               </s-box>

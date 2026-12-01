@@ -1,7 +1,7 @@
 // Handles actions for both the dashboard and /app/api.
 import type { AdminApiContext } from "@shopify/shopify-app-react-router/server";
 import prisma from "../db.server";
-import { oneClickFixes, recommendedFixes, type FixId } from "../fixes";
+import { editsThemeCode, oneClickFixes, recommendedFixes, type FixId } from "../fixes";
 import { runPageSpeed, type Audit, type Metric, type Strategy } from "./pagespeed.server";
 import { getStoreInfo } from "./theme.server";
 import { applyPlan, findLcpImage, planFixes, type FixReport } from "./optimizer.server";
@@ -27,6 +27,12 @@ export type IntentResult = {
   changedFiles?: string[];
   fixes?: FixId[];
 };
+
+// Public apps may edit theme code only after Shopify grants the write_themes exemption.
+// Set THEME_WRITE_ENABLED=true in .env once it is approved.
+export function themeWriteEnabled() {
+  return process.env.THEME_WRITE_ENABLED === "true";
+}
 
 export function parseTest(
   test: Awaited<ReturnType<typeof prisma.speedTest.findFirst>>,
@@ -87,8 +93,11 @@ export async function handleIntent(
           : store.themes.find((t) => t.id === body.themeId);
       if (!theme || !test) throw new Error("Theme or speed test not found.");
 
+      const themeWrite = themeWriteEnabled();
       const fixes: FixId[] =
-        body.intent === "optimize" ? oneClickFixes(recommendedFor(test)) : body.fixes;
+        body.intent === "optimize"
+          ? oneClickFixes(recommendedFor(test), themeWrite)
+          : (body.fixes as FixId[]).filter((id) => themeWrite || !editsThemeCode(id));
       if (!fixes.length) {
         return { intent: body.intent, ok: true, reports: [], changedFiles: [], fixes };
       }
