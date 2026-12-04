@@ -401,7 +401,6 @@ export default function Dashboard() {
                   <s-checkbox
                     label={fix.title}
                     checked={selected.includes(fix.id)}
-                    disabled={!allowed(fix.id)}
                     onChange={(e) => toggleFix(fix.id, e.currentTarget.checked)}
                   />
                   <s-text color="subdued">{fix.description}</s-text>
@@ -411,7 +410,7 @@ export default function Dashboard() {
                     ))}
                     {recommended.includes(fix.id) && <s-badge tone="info">Recommended</s-badge>}
                     {fix.risk === "medium" && <s-badge tone="warning">Medium risk</s-badge>}
-                    {!allowed(fix.id) && <s-badge>Needs Shopify approval</s-badge>}
+                    {!allowed(fix.id) && <s-badge>Needs Shopify approval · preview only</s-badge>}
                   </s-stack>
                 </s-stack>
               </s-box>
@@ -429,12 +428,24 @@ export default function Dashboard() {
                 variant="primary"
                 tone={selectedTheme?.role === "MAIN" ? "critical" : "auto"}
                 onClick={() => runFixes("apply")}
-                disabled={!selected.length || fixing || boosting || previewData?.intent !== "preview"}
+                disabled={
+                  !selected.length ||
+                  !selected.every(allowed) ||
+                  fixing ||
+                  boosting ||
+                  previewData?.intent !== "preview"
+                }
                 {...(fixing && (fixFetcher.json as any)?.intent === "apply" ? { loading: true } : {})}
               >
                 {selectedTheme?.role === "MAIN" ? "Apply to live theme" : "Apply to theme"}
               </s-button>
             </s-stack>
+            {!selected.every(allowed) && (
+              <s-text color="subdued">
+                Fixes marked "Needs Shopify approval" edit theme code. You can preview exactly which
+                files they would change; applying them unlocks once Shopify approves theme access.
+              </s-text>
+            )}
 
             {previewData?.reports && (
               <s-banner

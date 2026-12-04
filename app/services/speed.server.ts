@@ -97,7 +97,10 @@ export async function handleIntent(
       const fixes: FixId[] =
         body.intent === "optimize"
           ? oneClickFixes(recommendedFor(test), themeWrite)
-          : (body.fixes as FixId[]).filter((id) => themeWrite || !editsThemeCode(id));
+          : body.intent === "preview"
+            ? // Preview only reads theme files, so every fix can be previewed without the exemption.
+              (body.fixes as FixId[])
+            : (body.fixes as FixId[]).filter((id) => themeWrite || !editsThemeCode(id));
       if (!fixes.length) {
         return { intent: body.intent, ok: true, reports: [], changedFiles: [], fixes };
       }
