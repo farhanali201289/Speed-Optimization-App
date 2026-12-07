@@ -21,7 +21,7 @@ An embedded Shopify app (React Router + Polaris web components) that:
 
 Preconnect and LCP-preload tags are rendered by the **Speed Optimizer app embed** (theme app extension in `extensions/speed-optimizer`, target `head`). The app saves them in the `speed_optimizer.head_config` app-data metafield, so these two fixes never change theme code. The merchant turns the embed on once from the dashboard banner (theme editor deep link).
 
-Theme-code fixes (async CSS, lazy media, font-display, defer JS) need Shopify's `write_themes` exemption for public apps. They stay disabled ("Needs Shopify approval") until `THEME_WRITE_ENABLED=true` is set in the VPS `.env`; without it, one-click applies only the app-embed fixes. If Shopify still denies a theme write, the app shows a clear message and records nothing in History.
+Theme-code fixes (async CSS, lazy media, font-display, defer JS) need Shopify's `write_themes` exemption for public apps. Shopify approved it on 2026-12-04 (ticket 72550132) for this use case only: editing theme files on the merchant's action, with backup and rollback. The app must never install, upload or distribute themes (requirement 1.1.3). The fixes stay disabled ("Needs Shopify approval") until `THEME_WRITE_ENABLED=true` is set in the VPS `.env`; without it, one-click applies only the app-embed fixes. If Shopify still denies a theme write, the app shows a clear message and records nothing in History.
 
 ## Local setup
 
