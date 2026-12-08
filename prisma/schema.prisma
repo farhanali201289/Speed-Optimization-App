@@ -42,9 +42,12 @@ model SpeedTest {
   score     Int
   metrics   String
   audits    String
+  // Mobile and desktop tests run together share a batchId.
+  batchId   String?
   createdAt DateTime @default(now())
 
   @@index([shop, createdAt])
+  @@index([shop, batchId])
 }
 
 // Theme par apply kiye gaye fixes. backups me original file content hai taake rollback ho sake.

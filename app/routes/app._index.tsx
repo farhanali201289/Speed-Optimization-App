@@ -9,40 +9,44 @@ import { useAppBridge } from "@shopify/app-bridge-react";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 
 import { authenticate } from "../shopify.server";
-import prisma from "../db.server";
-import { FIXES, editsThemeCode, oneClickFixes, scoreTone, type FixId } from "../fixes";
+import { FIXES, editsThemeCode, oneClickFixes, type FixId } from "../fixes";
 import type { Metric, Strategy } from "../services/pagespeed.server";
 import { getStoreInfo } from "../services/theme.server";
 import { embedActivationUrl, isEmbedEnabled } from "../services/head-config.server";
 import {
   handleIntent,
   lastOptimization,
-  parseTest,
-  recommendedFor,
+  recentBatches,
+  recommendedForBatch,
   themeWriteEnabled,
   type IntentResult,
+  type SpeedBatch,
 } from "../services/speed.server";
+import {
+  ProgressRing,
+  SPEED_UI_CSS,
+  ScoreGauge,
+  StepList,
+  scoreColor,
+  useStepProgress,
+  type ProgressStep,
+} from "../components/speed-ui";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { admin, session } = await authenticate.admin(request);
-  const [store, tests, lastRun] = await Promise.all([
+  const [store, batches, lastRun] = await Promise.all([
     getStoreInfo(admin),
-    prisma.speedTest.findMany({
-      where: { shop: session.shop },
-      orderBy: { createdAt: "desc" },
-      take: 2,
-    }),
+    recentBatches(session.shop, 2),
     lastOptimization(session.shop),
   ]);
-  const [latest, previous] = tests.map(parseTest);
+  const [latest = null, previous = null] = batches;
   const liveTheme = store.themes.find((t) => t.role === "MAIN");
 
   return {
     store,
     latest,
-    previous:
-      previous && latest && previous.strategy === latest.strategy ? previous : null,
-    recommended: latest ? [...new Set(recommendedFor(latest))] : [],
+    previous: previous && latest && previous.url === latest.url ? previous : null,
+    recommended: latest ? recommendedForBatch(latest) : [],
     lastRun,
     embedEnabled: liveTheme ? await isEmbedEnabled(admin, liveTheme.id) : false,
     themeWrite: themeWriteEnabled(),
@@ -55,6 +59,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   return handleIntent(admin, session.shop, await request.json());
 };
 
+const STRATEGIES: Strategy[] = ["mobile", "desktop"];
+
 const METRIC_SHORT: Record<string, string> = {
   "first-contentful-paint": "FCP",
   "largest-contentful-paint": "LCP",
@@ -63,16 +69,20 @@ const METRIC_SHORT: Record<string, string> = {
   "speed-index": "Speed Index",
 };
 
-type Stage = "idle" | "before" | "apply" | "after" | "done" | "error";
-
-const STAGE_TEXT: Record<Stage, string> = {
-  idle: "",
-  before: "1/3 — Testing current speed (30–60 sec)…",
-  apply: "2/3 — Applying fixes to the live theme (with backup)…",
-  after: "3/3 — Re-testing speed after fixes (30–60 sec)…",
-  done: "",
-  error: "",
+const DEVICE: Record<Strategy, { icon: string; label: string }> = {
+  mobile: { icon: "📱", label: "Mobile" },
+  desktop: { icon: "🖥️", label: "Desktop" },
 };
+
+const BOOST_STEPS: ProgressStep[] = [
+  { label: "Test current speed", detail: "Mobile and desktop PageSpeed tests run together", weight: 40, seconds: 55 },
+  { label: "Apply safe fixes", detail: "On the live theme, every file backed up first", weight: 15, seconds: 12 },
+  { label: "Re-test speed", detail: "Mobile and desktop again, to measure the gain", weight: 45, seconds: 60 },
+];
+
+const TEST_STEPS: ProgressStep[] = [
+  { label: "Run PageSpeed tests", detail: "Mobile and desktop together, about a minute", weight: 1, seconds: 55 },
+];
 
 // Calls /app/api. App Bridge adds the session token to this fetch automatically.
 async function callApi(body: object): Promise<IntentResult> {
@@ -87,8 +97,68 @@ async function callApi(body: object): Promise<IntentResult> {
   return data;
 }
 
-function metricValue(metrics: Metric[] | undefined, id: string) {
-  return metrics?.find((m) => m.id === id)?.displayValue ?? "—";
+function metric(metrics: Metric[] | undefined, id: string) {
+  return metrics?.find((m) => m.id === id);
+}
+
+function MetricValue({ m }: { m: Metric | undefined }) {
+  if (!m) return <span className="so-muted">—</span>;
+  return (
+    <span className="so-val">
+      <span className="so-dot" style={{ background: scoreColor((m.score ?? 0) * 100) }} />
+      {m.displayValue}
+    </span>
+  );
+}
+
+function Delta({ before, after }: { before?: number; after?: number }) {
+  if (before == null || after == null) return null;
+  const d = after - before;
+  const cls = d > 0 ? "so-delta-up" : d < 0 ? "so-delta-down" : "so-delta-same";
+  return <span className={`so-delta ${cls}`}>{d > 0 ? `+${d}` : d === 0 ? "±0" : d}</span>;
+}
+
+function deviceScores(scores?: Partial<Record<Strategy, number>>) {
+  return STRATEGIES.filter((s) => scores?.[s] != null)
+    .map((s) => `${DEVICE[s].label} ${scores![s]}`)
+    .join(" · ");
+}
+
+// Before/after card for one device of the last optimization.
+function CompareCard({ device, before, after }: { device: Strategy; before: SpeedBatch; after: SpeedBatch | null }) {
+  const b = before[device];
+  const a = after?.[device] ?? null;
+  return (
+    <div className="so-card">
+      <div className="so-card-head">
+        <span className="so-card-title">{DEVICE[device].icon} {DEVICE[device].label}</span>
+        <Delta before={b?.score} after={a?.score} />
+      </div>
+      <div className="so-compare">
+        <ScoreGauge score={b?.score} size={84} caption="Before" />
+        <span className="so-arrow">→</span>
+        <ScoreGauge score={a?.score} size={84} caption="After" />
+      </div>
+      {b || a ? (
+        <table className="so-metrics">
+          <thead>
+            <tr><th>Metric</th><th>Before</th><th>After</th></tr>
+          </thead>
+          <tbody>
+            {Object.entries(METRIC_SHORT).map(([id, label]) => (
+              <tr key={id}>
+                <td>{label}</td>
+                <td><MetricValue m={metric(b?.metrics, id)} /></td>
+                <td><MetricValue m={metric(a?.metrics, id)} /></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : (
+        <p className="so-muted">This device wasn&apos;t tested in this run.</p>
+      )}
+    </div>
+  );
 }
 
 export default function Dashboard() {
@@ -100,31 +170,28 @@ export default function Dashboard() {
   const shopify = useAppBridge();
   const revalidator = useRevalidator();
 
-  const testFetcher = useFetcher<IntentResult>();
   const fixFetcher = useFetcher<IntentResult>();
 
   const liveTheme = store.themes.find((t) => t.role === "MAIN");
   const [url, setUrl] = useState(latest?.url ?? store.storeUrl);
-  const [strategy, setStrategy] = useState<Strategy>(latest?.strategy ?? "mobile");
   const [themeId, setThemeId] = useState(liveTheme?.id ?? store.themes[0]?.id ?? "");
   const [selected, setSelected] = useState<FixId[]>(selectable);
 
-  const [stage, setStage] = useState<Stage>("idle");
-  const [stageError, setStageError] = useState("");
+  // Running step of the one-click flow (-1 idle, BOOST_STEPS.length done) and of the test-only run.
+  const [boostStep, setBoostStep] = useState(-1);
+  const [testStep, setTestStep] = useState(-1);
+  const [failed, setFailed] = useState("");
   const [noChanges, setNoChanges] = useState(false);
+  const [lastScores, setLastScores] = useState("");
 
   useEffect(() => setSelected(selectable), [latest?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const testing = testFetcher.state !== "idle";
+  const boosting = boostStep >= 0 && boostStep < BOOST_STEPS.length && !failed;
+  const testing = testStep === 0;
   const fixing = fixFetcher.state !== "idle";
-  const boosting = ["before", "apply", "after"].includes(stage);
-
-  useEffect(() => {
-    const data = testFetcher.data;
-    if (testFetcher.state !== "idle" || !data) return;
-    if (data.ok) shopify.toast.show(`Speed test complete: score ${data.score}`);
-    else shopify.toast.show(data.error ?? "Speed test failed", { isError: true });
-  }, [testFetcher.state, testFetcher.data, shopify]);
+  const busy = boosting || testing || fixing;
+  const boostPercent = useStepProgress(BOOST_STEPS, boostStep, !!failed);
+  const testPercent = useStepProgress(TEST_STEPS, testStep);
 
   useEffect(() => {
     const data = fixFetcher.data;
@@ -136,48 +203,57 @@ export default function Dashboard() {
     }
   }, [fixFetcher.state, fixFetcher.data, shopify, revalidator]);
 
-  const submitJson = (fetcher: typeof testFetcher, payload: object) =>
-    fetcher.submit(payload as Record<string, any>, {
-      method: "POST",
-      encType: "application/json",
-    });
-
-  const runTest = () => submitJson(testFetcher, { intent: "test", url, strategy });
   const runFixes = (intent: "preview" | "apply") =>
-    submitJson(fixFetcher, { intent, themeId, testId: latest?.id, fixes: selected });
+    fixFetcher.submit(
+      { intent, themeId, batchId: latest?.id ?? "", fixes: selected },
+      { method: "POST", encType: "application/json" },
+    );
 
   const toggleFix = (id: FixId, checked: boolean) =>
     setSelected((prev) => (checked ? [...prev, id] : prev.filter((f) => f !== id)));
 
-  // One click: test -> low-risk fixes on the live theme -> re-test.
+  const runTest = async () => {
+    setTestStep(0);
+    try {
+      const result = await callApi({ intent: "test", url });
+      setTestStep(1);
+      revalidator.revalidate();
+      shopify.toast.show(`Speed test complete: ${deviceScores(result.scores)}`);
+    } catch (error) {
+      setTestStep(-1);
+      shopify.toast.show(error instanceof Error ? error.message : String(error), { isError: true });
+    }
+  };
+
+  // One click: test both devices -> low-risk fixes on the live theme -> re-test both devices.
   const boost = async () => {
-    setStageError("");
+    setFailed("");
     setNoChanges(false);
     try {
-      setStage("before");
-      const before = await callApi({ intent: "test", url, strategy });
+      setBoostStep(0);
+      const before = await callApi({ intent: "test", url });
 
-      setStage("apply");
-      const optimized = await callApi({ intent: "optimize", testId: before.testId });
+      setBoostStep(1);
+      const optimized = await callApi({ intent: "optimize", batchId: before.batchId });
       if (!optimized.changedFiles?.length) {
         setNoChanges(true);
-        setStage("done");
+        setBoostStep(BOOST_STEPS.length);
         revalidator.revalidate();
         shopify.toast.show("Live theme is already optimized");
         return;
       }
 
-      setStage("after");
+      setBoostStep(2);
       // Give Shopify a moment to publish the theme change.
       await new Promise((r) => setTimeout(r, 5000));
-      const after = await callApi({ intent: "test", url, strategy });
+      const after = await callApi({ intent: "test", url });
 
-      setStage("done");
+      setBoostStep(BOOST_STEPS.length);
+      setLastScores(`${deviceScores(before.scores)} → ${deviceScores(after.scores)}`);
       revalidator.revalidate();
-      shopify.toast.show(`Score: ${before.score} → ${after.score}`);
+      shopify.toast.show(`Optimized: ${deviceScores(after.scores)}`);
     } catch (error) {
-      setStage("error");
-      setStageError(error instanceof Error ? error.message : String(error));
+      setFailed(error instanceof Error ? error.message : String(error));
       revalidator.revalidate();
     }
   };
@@ -185,10 +261,23 @@ export default function Dashboard() {
   const previewData = fixFetcher.data?.ok ? fixFetcher.data : null;
   const selectedTheme = store.themes.find((t) => t.id === themeId);
   const autoFixes = FIXES.filter((f) => oneClickFixes(recommended, themeWrite).includes(f.id));
+  const showBoostProgress = boostStep >= 0;
+
+  // Failing audits of either device, with the devices that flagged them.
+  const issues = new Map<string, { title: string; value?: string; devices: Strategy[] }>();
+  for (const device of STRATEGIES) {
+    for (const a of latest?.[device]?.audits ?? []) {
+      if (a.score === null || a.score >= 0.9) continue;
+      const entry = issues.get(a.id) ?? { title: a.title, value: a.displayValue, devices: [] };
+      entry.devices.push(device);
+      issues.set(a.id, entry);
+    }
+  }
 
   return (
     <s-page heading="Speed Optimizer">
-      <s-section heading="⚡ One-click speed boost">
+      <style>{SPEED_UI_CSS}</style>
+      <s-section>
         <s-stack direction="block" gap="base">
           {!embedEnabled && (
             <s-banner tone="warning" heading="Turn on the Speed Optimizer app embed">
@@ -201,32 +290,42 @@ export default function Dashboard() {
               </s-button>
             </s-banner>
           )}
-          <s-paragraph>
-            In one click: your store's speed is tested, safe (low-risk) fixes are applied to the live
-            theme ({liveTheme?.name ?? "—"}), and it's re-tested to show the before/after score.
-            Every change is backed up and can be rolled back from the History page.
-          </s-paragraph>
-          <s-stack direction="inline" gap="base" alignItems="center">
-            <s-button
-              variant="primary"
-              onClick={boost}
-              disabled={boosting || testing || fixing || !liveTheme}
-              {...(boosting ? { loading: true } : {})}
-            >
-              Speed up my store
-            </s-button>
-            <s-text color="subdued">
-              {url} · {strategy === "mobile" ? "Mobile" : "Desktop"}
-            </s-text>
-          </s-stack>
 
-          {boosting && <s-paragraph>{STAGE_TEXT[stage]}</s-paragraph>}
-          {stage === "error" && (
+          <div className="so-hero">
+            <div className="so-hero-row">
+              <div>
+                <h2>⚡ One-click speed boost</h2>
+                <p>
+                  Tests your store on mobile and desktop together, applies safe fixes to the live
+                  theme ({liveTheme?.name ?? "—"}), then re-tests both. Every change is backed up and
+                  can be rolled back from History.
+                </p>
+                <div className="so-chips">
+                  <span className="so-chip">📱 Mobile</span>
+                  <span className="so-chip">🖥️ Desktop</span>
+                  <span className="so-chip">🔒 Backup + rollback</span>
+                  <span className="so-chip" title={url}>🌐 {url.replace(/^https?:\/\//, "")}</span>
+                </div>
+              </div>
+              <button className="so-cta" onClick={boost} disabled={busy || !liveTheme}>
+                {boosting ? "Optimizing…" : "Speed up my store"}
+              </button>
+            </div>
+
+            {showBoostProgress && (
+              <div className="so-progress">
+                <ProgressRing percent={boostPercent} />
+                <StepList steps={BOOST_STEPS} current={boostStep} failed={!!failed} />
+              </div>
+            )}
+          </div>
+
+          {failed && (
             <s-banner tone="critical" heading="One-click optimization stopped">
-              <s-paragraph>{stageError}</s-paragraph>
+              <s-paragraph>{failed}</s-paragraph>
             </s-banner>
           )}
-          {stage === "done" && noChanges && (
+          {boostStep === BOOST_STEPS.length && noChanges && (
             <s-banner tone="info" heading="Live theme is already optimized">
               <s-paragraph>
                 All safe fixes are already applied. For more speed, try the medium-risk fix
@@ -234,54 +333,11 @@ export default function Dashboard() {
               </s-paragraph>
             </s-banner>
           )}
-
-          {lastRun && (
-            <s-box padding="base" borderWidth="base" borderRadius="base" background="subdued">
-              <s-stack direction="block" gap="small-200">
-                <s-stack direction="inline" gap="base" alignItems="center">
-                  <s-heading>Last optimization</s-heading>
-                  <s-text color="subdued">
-                    {lastRun.themeName} · {new Date(lastRun.createdAt).toLocaleString()}
-                  </s-text>
-                </s-stack>
-                <s-stack direction="inline" gap="base" alignItems="center">
-                  <s-text>Score:</s-text>
-                  <s-badge tone={scoreTone(lastRun.before.score)} size="large">
-                    {`Before ${lastRun.before.score}`}
-                  </s-badge>
-                  <s-text>→</s-text>
-                  {lastRun.after ? (
-                    <s-badge tone={scoreTone(lastRun.after.score)} size="large">
-                      {`After ${lastRun.after.score}`}
-                    </s-badge>
-                  ) : (
-                    <s-text color="subdued">after-test not run yet</s-text>
-                  )}
-                </s-stack>
-                <s-table>
-                  <s-table-header-row>
-                    <s-table-header>Metric</s-table-header>
-                    <s-table-header>Before</s-table-header>
-                    <s-table-header>After</s-table-header>
-                  </s-table-header-row>
-                  <s-table-body>
-                    {Object.entries(METRIC_SHORT).map(([id, label]) => (
-                      <s-table-row key={id}>
-                        <s-table-cell>{label}</s-table-cell>
-                        <s-table-cell>{metricValue(lastRun.before.metrics, id)}</s-table-cell>
-                        <s-table-cell>{metricValue(lastRun.after?.metrics, id)}</s-table-cell>
-                      </s-table-row>
-                    ))}
-                  </s-table-body>
-                </s-table>
-                <s-text color="subdued">Fixes applied: {lastRun.fixes.join(", ") || "—"}</s-text>
-                <s-text color="subdued">
-                  PageSpeed scores vary a little between runs (±5), so compare LCP/FCP too.
-                </s-text>
-              </s-stack>
-            </s-box>
+          {boostStep === BOOST_STEPS.length && lastScores && (
+            <s-banner tone="success" heading="Your store has been optimized">
+              <s-paragraph>{lastScores}</s-paragraph>
+            </s-banner>
           )}
-
           {latest && autoFixes.length > 0 && !lastRun?.after && (
             <s-text color="subdued">
               Fixes the next one-click run will apply: {autoFixes.map((f) => f.title).join(", ")}
@@ -290,97 +346,112 @@ export default function Dashboard() {
         </s-stack>
       </s-section>
 
-      <s-section heading="1. PageSpeed Insights test">
+      {lastRun && (
+        <s-section heading="Last optimization">
+          <s-stack direction="block" gap="base">
+            <s-text color="subdued">
+              {lastRun.themeName} · {new Date(lastRun.createdAt).toLocaleString()}
+              {!lastRun.after && " · after-test not run yet"}
+            </s-text>
+            <div className="so-grid">
+              {STRATEGIES.map((d) => (
+                <CompareCard key={d} device={d} before={lastRun.before} after={lastRun.after} />
+              ))}
+            </div>
+            <s-text color="subdued">Fixes applied: {lastRun.fixes.join(", ") || "—"}</s-text>
+            <s-text color="subdued">
+              PageSpeed scores vary a little between runs (±5), so compare LCP and FCP too.
+            </s-text>
+          </s-stack>
+        </s-section>
+      )}
+
+      <s-section heading="PageSpeed Insights test">
         <s-stack direction="block" gap="base">
           <s-url-field
             label="Page URL"
             value={url}
             onChange={(e) => setUrl(e.currentTarget.value)}
-            details="Test any page of your store. On a password-protected store, PSI tests the password page."
+            details="Mobile and desktop are tested together. On a password-protected store, PSI tests the password page."
           />
-          <s-select
-            label="Device"
-            value={strategy}
-            onChange={(e) => setStrategy(e.currentTarget.value as Strategy)}
-          >
-            <s-option value="mobile">Mobile</s-option>
-            <s-option value="desktop">Desktop</s-option>
-          </s-select>
           <s-stack direction="inline" gap="base">
-            <s-button
-              onClick={runTest}
-              disabled={boosting}
-              {...(testing ? { loading: true } : {})}
-            >
-              Run speed test only
+            <s-button onClick={runTest} disabled={busy} {...(testing ? { loading: true } : {})}>
+              Run speed test (mobile + desktop)
             </s-button>
           </s-stack>
           {testing && (
-            <s-paragraph>
-              Running Google Lighthouse test, this can take 30–60 seconds…
-            </s-paragraph>
+            <div className="so-progress" style={{ border: "1px solid #e3e5ee" }}>
+              <ProgressRing percent={testPercent} size={120} />
+              <StepList steps={TEST_STEPS} current={testStep} />
+            </div>
           )}
         </s-stack>
       </s-section>
 
       {latest && (
-        <s-section heading="2. Result">
+        <s-section heading="Result">
           <s-stack direction="block" gap="base">
-            <s-stack direction="inline" gap="base" alignItems="center">
-              <s-heading>Performance score: {latest.score}</s-heading>
-              <s-badge tone={scoreTone(latest.score)}>
-                {latest.strategy === "mobile" ? "Mobile" : "Desktop"}
-              </s-badge>
-              {previous && (
-                <s-badge tone={latest.score >= previous.score ? "success" : "critical"}>
-                  {`Previous: ${previous.score} (${latest.score >= previous.score ? "+" : ""}${latest.score - previous.score})`}
-                </s-badge>
-              )}
-            </s-stack>
             <s-text color="subdued">
               {latest.url} · {new Date(latest.createdAt).toLocaleString()}
             </s-text>
+            <div className="so-grid">
+              {STRATEGIES.map((d) => (
+                <div className="so-card" key={d}>
+                  <div className="so-card-head">
+                    <span className="so-card-title">{DEVICE[d].icon} {DEVICE[d].label}</span>
+                    {previous?.[d] && latest[d] && (
+                      <span className="so-muted">
+                        Previous {previous[d]!.score} <Delta before={previous[d]!.score} after={latest[d]!.score} />
+                      </span>
+                    )}
+                  </div>
+                  <div className="so-compare">
+                    <ScoreGauge score={latest[d]?.score} size={110} caption="Performance" />
+                  </div>
+                  {!latest[d] && <p className="so-muted">Not tested in this run.</p>}
+                </div>
+              ))}
+            </div>
 
-            <s-table>
-              <s-table-header-row>
-                <s-table-header>Metric</s-table-header>
-                <s-table-header>Value</s-table-header>
-                <s-table-header>Previous</s-table-header>
-              </s-table-header-row>
-              <s-table-body>
-                {latest.metrics.map((m) => {
-                  const prev = previous?.metrics.find((p) => p.id === m.id);
-                  return (
-                    <s-table-row key={m.id}>
-                      <s-table-cell>{METRIC_SHORT[m.id] ?? m.title}</s-table-cell>
-                      <s-table-cell>
-                        <s-badge tone={scoreTone((m.score ?? 0) * 100)}>{m.displayValue}</s-badge>
-                      </s-table-cell>
-                      <s-table-cell>{prev?.displayValue ?? "—"}</s-table-cell>
-                    </s-table-row>
-                  );
-                })}
-              </s-table-body>
-            </s-table>
+            <div className="so-card">
+              <table className="so-metrics">
+                <thead>
+                  <tr><th>Metric</th><th>📱 Mobile</th><th>🖥️ Desktop</th></tr>
+                </thead>
+                <tbody>
+                  {Object.entries(METRIC_SHORT).map(([id, label]) => (
+                    <tr key={id}>
+                      <td>{label}</td>
+                      <td><MetricValue m={metric(latest.mobile?.metrics, id)} /></td>
+                      <td><MetricValue m={metric(latest.desktop?.metrics, id)} /></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
 
             <s-heading>Issues (opportunities & diagnostics)</s-heading>
-            <s-unordered-list>
-              {latest.audits
-                .filter((a) => a.score !== null && a.score < 0.9)
-                .slice(0, 12)
-                .map((a) => (
-                  <s-list-item key={a.id}>
-                    {a.title}
-                    {a.displayValue ? ` — ${a.displayValue}` : ""}
-                  </s-list-item>
-                ))}
-            </s-unordered-list>
+            <ul className="so-issues">
+              {[...issues.values()].slice(0, 14).map((issue) => (
+                <li className="so-issue" key={issue.title}>
+                  <span>
+                    {issue.title}
+                    {issue.value ? <span className="so-muted"> — {issue.value}</span> : null}
+                  </span>
+                  <span style={{ display: "flex", gap: 6 }}>
+                    {issue.devices.map((d) => (
+                      <span className="so-tag" key={d}>{DEVICE[d].label}</span>
+                    ))}
+                  </span>
+                </li>
+              ))}
+            </ul>
           </s-stack>
         </s-section>
       )}
 
       {latest && (
-        <s-section heading="3. Theme fixes (advanced)">
+        <s-section heading="Theme fixes (advanced)">
           <s-stack direction="block" gap="base">
             <s-select
               label="Theme"
@@ -488,8 +559,9 @@ export default function Dashboard() {
       <s-section slot="aside" heading="How it works">
         <s-ordered-list>
           <s-list-item>Click "Speed up my store" — the app does the rest.</s-list-item>
+          <s-list-item>Mobile and desktop are tested together, before and after.</s-list-item>
           <s-list-item>Only safe fixes are applied to the live theme, with a backup.</s-list-item>
-          <s-list-item>Before/after score and LCP/FCP are shown above.</s-list-item>
+          <s-list-item>Before/after scores for both devices are shown above.</s-list-item>
           <s-list-item>If anything looks wrong, roll back from the History page.</s-list-item>
         </s-ordered-list>
       </s-section>

@@ -58,10 +58,10 @@ export interface Plan {
 
 interface PlanInput {
   fixes: FixId[];
-  audits: Audit[];
+  // Results of the devices tested together (mobile and/or desktop).
+  tests: { strategy: "mobile" | "desktop"; audits: Audit[] }[];
   testedUrl: string;
   storeUrl: string;
-  strategy: "mobile" | "desktop";
 }
 
 export function findLcpImage(audits: Audit[]): string | null {
@@ -112,6 +112,8 @@ export async function planFixes(
   const originals = new Map(files.map((f) => [f.filename, f.content]));
   const current = new Map(originals);
   const reports: FixReport[] = [];
+  // Fixes that don't depend on the device use what either device flagged.
+  const audits = input.tests.flatMap((t) => t.audits);
 
   if (!current.has(LAYOUT)) {
     throw new Error("layout/theme.liquid was not found in this theme.");
@@ -139,7 +141,7 @@ export async function planFixes(
         const testedOrigin = new URL(input.testedUrl).origin;
         // Fonts load via CORS and need crossorigin; CSS/JS connections don't.
         const origins = new Map<string, boolean>();
-        for (const url of auditUrls(input.audits, fix.auditIds)) {
+        for (const url of auditUrls(audits, fix.auditIds)) {
           const origin = new URL(url).origin;
           if (origin === storeOrigin || origin === testedOrigin) continue;
           const isFont = /\.(woff2?|ttf|otf)(\?|$)/i.test(url);
@@ -156,21 +158,25 @@ export async function planFixes(
       }
 
       case "preload-lcp": {
-        const image = findLcpImage(input.audits);
-        if (!image) {
-          report.notes.push("No LCP image found in the PSI result (the LCP element may be text).");
-          break;
-        }
         const path = new URL(input.testedUrl).pathname;
-        // Themes load different image sizes on mobile and desktop, so preload only for the tested device.
-        const media =
-          input.strategy === "desktop" ? "(min-width: 768px)" : "(max-width: 767px)";
-        headFixes.add(fix.id);
-        headAdd.preloads.push({ path, href: image, media });
-        report.notes.push(`LCP image (${input.strategy}): ${image}`);
-        report.notes.push(
-          "If you change this page's hero image, run the speed test and this fix again.",
-        );
+        // Themes load different image sizes on mobile and desktop, so each device gets its own preload.
+        for (const test of input.tests) {
+          const image = findLcpImage(test.audits);
+          if (!image) {
+            report.notes.push(`No LCP image found on ${test.strategy} (the LCP element may be text).`);
+            continue;
+          }
+          const media =
+            test.strategy === "desktop" ? "(min-width: 768px)" : "(max-width: 767px)";
+          headFixes.add(fix.id);
+          headAdd.preloads.push({ path, href: image, media });
+          report.notes.push(`LCP image (${test.strategy}): ${image}`);
+        }
+        if (headFixes.has(fix.id)) {
+          report.notes.push(
+            "If you change this page's hero image, run the speed test and this fix again.",
+          );
+        }
         break;
       }
 
@@ -197,7 +203,7 @@ export async function planFixes(
       }
 
       case "async-css": {
-        const blocking = auditUrls(input.audits, fix.auditIds).filter((u) =>
+        const blocking = auditUrls(audits, fix.auditIds).filter((u) =>
           /\.css(\?|$)/.test(u),
         );
         const blockingNames = new Set(
