@@ -59,7 +59,12 @@ export async function runPageSpeed(
   url: string,
   strategy: Strategy,
 ): Promise<SpeedResult> {
-  const params = new URLSearchParams({ url, strategy, category: "performance" });
+  // PageSpeed returns a cached result when the same URL is tested again within a few
+  // minutes, so a re-test right after fixes would just repeat the "before" numbers.
+  // A throwaway query parameter forces a fresh run; Shopify ignores it.
+  const fresh = new URL(url);
+  fresh.searchParams.set("_so", Date.now().toString(36));
+  const params = new URLSearchParams({ url: fresh.href, strategy, category: "performance" });
   if (process.env.PAGESPEED_API_KEY) {
     params.set("key", process.env.PAGESPEED_API_KEY);
   }
@@ -109,12 +114,18 @@ export async function runPageSpeed(
     .sort((a, b) => (b.savingsMs ?? 0) - (a.savingsMs ?? 0));
 
   return {
-    url: lh.finalDisplayedUrl ?? url,
+    url: withoutCacheBuster(lh.finalDisplayedUrl ?? url),
     strategy,
     score: Math.round((lh.categories.performance.score ?? 0) * 100),
     metrics,
     audits,
   };
+}
+
+function withoutCacheBuster(url: string) {
+  const u = new URL(url);
+  u.searchParams.delete("_so");
+  return u.href;
 }
 
 // Lighthouse truncates long attributes in node snippets with "…", e.g. src="//x.com/a.jpg?v=123…".
